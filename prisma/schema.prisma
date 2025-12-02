@@ -1,0 +1,485 @@
+// Kakiuchi FX Broker - Prisma Schema
+// すべての金額・価格・数量は BigInt で管理
+// 価格: ×10,000 | 金額: ×100 | ロット: ×1,000
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+// ============================================
+// ユーザー管理
+// ============================================
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  passwordHash  String
+  name          String
+  phone         String?
+
+  // KYC情報 - 住所
+  postalCode    String?            // 郵便番号
+  prefecture    String?            // 都道府県
+  city          String?            // 市区町村
+  address1      String?            // 番地
+  address2      String?            // 建物名・部屋番号
+
+  // KYC情報 - 本人確認書類
+  idDocumentType    IdDocumentType?   // 身分証明書の種類
+  idDocumentUrl     String?           // 身分証明書の画像URL（Supabase Storage）
+  addressDocumentType AddressDocumentType? // 住所確認書類の種類
+  addressDocumentUrl  String?         // 住所確認書類の画像URL
+
+  // KYCステータス
+  kycStatus     KycStatus @default(PENDING)
+  kycSubmittedAt DateTime?
+  kycVerifiedAt DateTime?
+  kycRejectedReason String?
+
+  // ステータス
+  role          UserRole  @default(USER)
+  isActive      Boolean   @default(true)
+  emailVerified DateTime?
+
+  // タイムスタンプ
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lastLoginAt   DateTime?
+
+  // リレーション
+  accounts      Account[]
+  sessions      Session[]
+  auditLogs     AuditLog[]
+  alerts        Alert[]
+}
+
+enum UserRole {
+  USER
+  ADMIN
+}
+
+enum KycStatus {
+  PENDING       // 未提出
+  SUBMITTED     // 提出済み（審査待ち）
+  VERIFIED      // 承認済み
+  REJECTED      // 却下
+}
+
+enum IdDocumentType {
+  DRIVERS_LICENSE    // 運転免許証
+  PASSPORT           // パスポート
+  MY_NUMBER_CARD     // マイナンバーカード
+  RESIDENCE_CARD     // 在留カード
+}
+
+enum AddressDocumentType {
+  UTILITY_BILL       // 公共料金請求書
+  BANK_STATEMENT     // 銀行取引明細
+  TAX_DOCUMENT       // 住民税決定通知書
+  RESIDENCE_CERT     // 住民票
+}
+
+// ============================================
+// 口座管理
+// ============================================
+
+model Account {
+  id              String   @id @default(cuid())
+  userId          String
+  user            User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // 口座番号（表示用）
+  accountNumber   String   @unique
+
+  // 残高管理（すべてBigInt、×100）
+  balance         BigInt   @default(0)      // 口座残高
+  equity          BigInt   @default(0)      // 有効証拠金
+  usedMargin      BigInt   @default(0)      // 使用中証拠金
+  freeMargin      BigInt   @default(0)      // 余剰証拠金
+
+  // レバレッジ設定（ユーザー選択）
+  leverage        Int      @default(100)    // 25, 50, 100, 200, 500
+
+  // 口座ステータス
+  status          AccountStatus @default(ACTIVE)
+
+  // タイムスタンプ
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  // リレーション
+  orders          Order[]
+  positions       Position[]
+  trades          Trade[]
+  transactions    Transaction[]
+
+  @@index([userId])
+}
+
+enum AccountStatus {
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+// ============================================
+// 注文管理
+// ============================================
+
+model Order {
+  id              String      @id @default(cuid())
+  accountId       String
+  account         Account     @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  // 注文内容
+  symbol          String      @default("GBPJPY")
+  side            OrderSide
+  orderType       OrderType
+
+  // 数量と価格（BigInt）
+  quantity        BigInt               // ロット数 ×1000
+  price           BigInt?              // 指値価格 ×10000
+  stopPrice       BigInt?              // 逆指値価格 ×10000
+
+  // 決済注文用
+  stopLoss        BigInt?              // SL価格 ×10000
+  takeProfit      BigInt?              // TP価格 ×10000
+
+  // ステータス
+  status          OrderStatus @default(PENDING)
+  filledQuantity  BigInt      @default(0)
+  filledPrice     BigInt?              // 約定価格 ×10000
+
+  // エラー情報
+  rejectReason    String?
+
+  // タイムスタンプ
+  createdAt       DateTime    @default(now())
+  updatedAt       DateTime    @updatedAt
+  expireAt        DateTime?
+  filledAt        DateTime?
+  cancelledAt     DateTime?
+
+  // リレーション
+  trades          Trade[]
+  position        Position?   @relation(fields: [positionId], references: [id])
+  positionId      String?
+
+  @@index([accountId])
+  @@index([status])
+}
+
+enum OrderSide {
+  BUY
+  SELL
+}
+
+enum OrderType {
+  MARKET
+  LIMIT
+  STOP
+}
+
+enum OrderStatus {
+  PENDING       // 待機中（指値/逆指値）
+  FILLED        // 約定
+  CANCELLED     // キャンセル
+  REJECTED      // 拒否
+  EXPIRED       // 期限切れ
+}
+
+// ============================================
+// ポジション管理
+// ============================================
+
+model Position {
+  id              String         @id @default(cuid())
+  accountId       String
+  account         Account        @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  // ポジション内容
+  symbol          String         @default("GBPJPY")
+  side            OrderSide
+
+  // 数量と価格（BigInt）
+  quantity        BigInt                  // ロット数 ×1000
+  entryPrice      BigInt                  // 約定価格 ×10000
+
+  // 決済設定
+  stopLoss        BigInt?                 // SL価格 ×10000
+  takeProfit      BigInt?                 // TP価格 ×10000
+
+  // 証拠金
+  margin          BigInt         @default(0) // 必要証拠金 ×100
+
+  // ステータス
+  status          PositionStatus @default(OPEN)
+
+  // 決済情報
+  closePrice      BigInt?                 // 決済価格 ×10000
+  realizedPnl     BigInt?                 // 実現損益 ×100
+
+  // タイムスタンプ
+  openedAt        DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  closedAt        DateTime?
+
+  // リレーション
+  orders          Order[]
+  trades          Trade[]
+
+  @@index([accountId])
+  @@index([status])
+}
+
+enum PositionStatus {
+  OPEN
+  CLOSED
+  LIQUIDATED  // ロスカット
+}
+
+// ============================================
+// 取引履歴
+// ============================================
+
+model Trade {
+  id              String    @id @default(cuid())
+  accountId       String
+  account         Account   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  orderId         String
+  order           Order     @relation(fields: [orderId], references: [id])
+  positionId      String?
+  position        Position? @relation(fields: [positionId], references: [id])
+
+  // 取引内容
+  symbol          String    @default("GBPJPY")
+  side            OrderSide
+  tradeType       TradeType          // OPEN or CLOSE
+
+  // 数量と価格（BigInt）
+  quantity        BigInt             // ロット数 ×1000
+  price           BigInt             // 約定価格 ×10000
+
+  // 手数料（BigInt、×100）
+  commission      BigInt    @default(0)
+
+  // 損益（決済時のみ、×100）
+  pnl             BigInt?
+
+  // タイムスタンプ
+  executedAt      DateTime  @default(now())
+
+  @@index([accountId])
+  @@index([orderId])
+  @@index([executedAt])
+}
+
+enum TradeType {
+  OPEN
+  CLOSE
+}
+
+// ============================================
+// 入出金管理
+// ============================================
+
+model Transaction {
+  id              String            @id @default(cuid())
+  accountId       String
+  account         Account           @relation(fields: [accountId], references: [id], onDelete: Cascade)
+
+  // 取引内容
+  type            TransactionType
+  amount          BigInt                     // 金額 ×100
+
+  // 銀行振込情報（入金時は振込元、出金時は振込先）
+  bankName        String?
+  bankBranch      String?
+  bankAccountType String?           // 普通/当座
+  bankAccountNumber String?
+  bankAccountName String?
+
+  // ステータス
+  status          TransactionStatus @default(PENDING)
+
+  // 管理者処理
+  processedBy     String?
+  processedAt     DateTime?
+  note            String?
+
+  // タイムスタンプ
+  createdAt       DateTime          @default(now())
+  updatedAt       DateTime          @updatedAt
+
+  @@index([accountId])
+  @@index([status])
+}
+
+enum TransactionType {
+  DEPOSIT
+  WITHDRAWAL
+}
+
+enum TransactionStatus {
+  PENDING     // 申請中
+  APPROVED    // 承認済み（処理待ち）
+  COMPLETED   // 完了
+  REJECTED    // 却下
+  CANCELLED   // キャンセル
+}
+
+// ============================================
+// システム設定（管理者用）
+// ============================================
+
+model SystemSettings {
+  id              String   @id @default(cuid())
+
+  // スプレッド設定（pips、×10で保存）
+  // 例: 0.5pips → 5
+  spreadMarkup    Int      @default(5)
+
+  // 手数料設定（1ロットあたり円、×100で保存）
+  // 例: 100円 → 10000
+  commissionPerLot BigInt  @default(0)
+
+  // 取引可能時間（将来用）
+  tradingEnabled  Boolean  @default(true)
+
+  // 最大レバレッジ（UI選択肢の上限）
+  maxLeverage     Int      @default(500)
+
+  // 最小/最大ロット
+  minLotSize      BigInt   @default(10)      // 0.01ロット ×1000
+  maxLotSize      BigInt   @default(100000)  // 100ロット ×1000
+
+  // ロスカット水準（%）
+  liquidationLevel Int     @default(20)
+
+  // 更新情報
+  updatedAt       DateTime @updatedAt
+  updatedBy       String?
+}
+
+// ============================================
+// 価格データ（ヒストリカル用）
+// ============================================
+
+model PriceData {
+  id          String   @id @default(cuid())
+  symbol      String   @default("GBPJPY")
+
+  // OHLC（BigInt、×10000）
+  open        BigInt
+  high        BigInt
+  low         BigInt
+  close       BigInt
+
+  // 出来高
+  volume      BigInt   @default(0)
+
+  // 時間枠
+  timeframe   Timeframe
+  timestamp   DateTime
+
+  @@unique([symbol, timeframe, timestamp])
+  @@index([symbol, timeframe])
+  @@index([timestamp])
+}
+
+enum Timeframe {
+  M1
+  M5
+  M15
+  M30
+  H1
+  H4
+  D1
+  W1
+}
+
+// ============================================
+// アラート通知
+// ============================================
+
+model Alert {
+  id          String      @id @default(cuid())
+  userId      String
+  user        User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  // アラート設定
+  symbol      String      @default("GBPJPY")
+  condition   AlertCondition
+  price       BigInt                   // 価格 ×10000
+
+  // ステータス
+  isActive    Boolean     @default(true)
+  triggeredAt DateTime?
+
+  // タイムスタンプ
+  createdAt   DateTime    @default(now())
+
+  @@index([userId])
+  @@index([isActive])
+}
+
+enum AlertCondition {
+  ABOVE
+  BELOW
+}
+
+// ============================================
+// セッション管理
+// ============================================
+
+model Session {
+  id           String   @id @default(cuid())
+  userId       String
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  sessionToken String   @unique
+  expires      DateTime
+
+  // デバイス情報
+  userAgent    String?
+  ipAddress    String?
+
+  createdAt    DateTime @default(now())
+
+  @@index([userId])
+}
+
+// ============================================
+// 監査ログ
+// ============================================
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  userId      String?
+  user        User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  // アクション詳細
+  action      String
+  entityType  String
+  entityId    String?
+
+  // 変更内容
+  oldValue    Json?
+  newValue    Json?
+
+  // メタデータ
+  ipAddress   String?
+  userAgent   String?
+
+  createdAt   DateTime @default(now())
+
+  @@index([userId])
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
